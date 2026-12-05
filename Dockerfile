@@ -1,12 +1,12 @@
 FROM ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb AS uv
 
 # Build stage: install a uv-managed Python (python-build-standalone) and the
-# venv. Debian trixie, so the glibc matches the distroless runtime below.
+# venv. python-build-standalone and the manylinux wheels target an old glibc,
+# so they run on the newer glibc of the Wolfi runtime below.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# Distro security updates the base image may lag behind; libgcc-s1 is copied
-# from here into the runtime image.
+# Distro security updates the base image may lag behind (build stage only).
 # hadolint ignore=DL3005
 RUN apt-get update && \
     apt-get upgrade -y && \
@@ -39,23 +39,15 @@ RUN set -eu; \
         "$py"/lib/python3.*/idlelib "$py"/lib/python3.*/tkinter \
         "$py"/lib/python3.*/turtledemo "$py"/lib/python3.*/lib-dynload/_tkinter.*
 
-# Python and pydantic-core need libgcc_s, which base-nossl lacks. Stage it with
-# its dpkg status entry, as distroless does, so image scanners still see it.
-RUN set -eu; \
-    mkdir -p /rootfs/var/lib/dpkg/status.d; \
-    dpkg-query -s libgcc-s1 > /rootfs/var/lib/dpkg/status.d/libgcc-s1; \
-    dpkg -L libgcc-s1 | while read -r f; do \
-        if [ -f "$f" ]; then cp -a --parents "$f" /rootfs; fi; \
-    done
-
 COPY app.py worker.py config.yaml ./
 
-# Runtime: distroless base-nossl, i.e. glibc, CA certificates and tzdata, with
-# no shell, apt, coreutils or OpenSSL. python-build-standalone links its own
+# Runtime: Chainguard's Wolfi-based glibc-dynamic, i.e. glibc, libgcc, CA
+# certificates and tzdata, with no shell, package manager or coreutils. Wolfi
+# ships upstream fixes quickly, so scanners report far fewer CVEs than for the
+# Debian-based distroless images. python-build-standalone links its own
 # OpenSSL, SQLite, zlib, libffi, etc. statically.
-FROM gcr.io/distroless/base-nossl-debian13:latest@sha256:f21fdfe4ede467d9ea8a6caaec1f8381ea4502243a3e8bb1c43df80c6fbaaeae
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:975a3e321b5169d7c78fcc559481eaacbe4220659c713ff4e896d9766f534f34
 
-COPY --from=build /rootfs/ /
 # The venv's python is a symlink to the interpreter, so it must keep its path.
 COPY --from=build /python /python
 COPY --from=build --chown=1000:1000 /app /app
@@ -69,7 +61,7 @@ ENV VIRTUAL_ENV=/app/.venv \
 HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
   CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8086/healthz')"]
 
-# Same uid as before, so existing ./data bind mounts keep working. distroless
+# Same uid as before, so existing ./data bind mounts keep working. The image
 # has no passwd entry for it, which Python and uvicorn don't need.
 USER 1000:1000
 
