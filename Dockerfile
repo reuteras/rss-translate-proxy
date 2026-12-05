@@ -46,7 +46,7 @@ COPY app.py worker.py config.yaml ./
 # ships upstream fixes quickly, so scanners report far fewer CVEs than for the
 # Debian-based distroless images. python-build-standalone links its own
 # OpenSSL, SQLite, zlib, libffi, etc. statically.
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:975a3e321b5169d7c78fcc559481eaacbe4220659c713ff4e896d9766f534f34 AS runtime
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:4f076ea9e26eb05353ab8aa0af7c43f0f6086152a52dc30b212dbdd7147565c3 AS runtime
 
 # The venv's python is a symlink to the interpreter, so it must keep its path.
 COPY --from=build /python /python
