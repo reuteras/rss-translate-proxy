@@ -43,6 +43,19 @@ updates:
         patterns:
           - "*"
 
+  # libretranslate/requirements.txt: newer Flask/Werkzeug/etc. installed over
+  # upstream LibreTranslate's venv; reviewed by hand (run a /translate after)
+  - package-ecosystem: "pip"
+    directory: "/libretranslate"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    groups:
+      libretranslate-deps:
+        patterns:
+          - "*"
+
   - package-ecosystem: "pre-commit"
     directory: "/"
     schedule:
