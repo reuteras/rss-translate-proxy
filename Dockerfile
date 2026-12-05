@@ -46,7 +46,7 @@ COPY app.py worker.py config.yaml ./
 # ships upstream fixes quickly, so scanners report far fewer CVEs than for the
 # Debian-based distroless images. python-build-standalone links its own
 # OpenSSL, SQLite, zlib, libffi, etc. statically.
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:975a3e321b5169d7c78fcc559481eaacbe4220659c713ff4e896d9766f534f34
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:975a3e321b5169d7c78fcc559481eaacbe4220659c713ff4e896d9766f534f34 AS runtime
 
 # The venv's python is a symlink to the interpreter, so it must keep its path.
 COPY --from=build /python /python
@@ -58,12 +58,24 @@ ENV VIRTUAL_ENV=/app/.venv \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
-  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8086/healthz')"]
-
 # Same uid as before, so existing ./data bind mounts keep working. The image
 # has no passwd entry for it, which Python and uvicorn don't need.
 USER 1000:1000
+
+# Worker image (compose builds it with `target: worker`). Its healthcheck lives
+# here rather than in docker-compose.yml: podman-compose rewrites a compose
+# healthcheck into `/bin/sh -c ...`, and this image has no shell. The exec
+# form below is kept as-is by both Docker and podman. See heartbeat_ok in
+# worker.py.
+FROM runtime AS worker
+HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
+  CMD ["python", "worker.py", "--healthcheck"]
+CMD ["python", "worker.py"]
+
+# Web app: the last stage, so it is the default build target.
+FROM runtime AS app
+HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
+  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8086/healthz')"]
 
 EXPOSE 8086
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8086"]
