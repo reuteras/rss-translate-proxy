@@ -62,6 +62,20 @@ There is no test suite. Verify changes by running the app and worker
 locally or via `docker compose up`, and checking `/feeds/<id>.xml` output
 and worker logs. Run `ruff check .` before considering Python changes done.
 
+## LibreTranslate image
+
+- `libretranslate/Dockerfile` is upstream's image plus `apt-get upgrade` and
+  newer Python packages over upstream's exact pins (Flask 3, Werkzeug 3,
+  Flask-Babel 4, waitress 3, requests), from `libretranslate/requirements.txt`
+  (hashes; compiled from `requirements.in`, command in its header). Upstream
+  v1.10.0 and its main branch still pin Flask 2.2.5/Werkzeug 2.3.8.
+- `pip check` runs in the build and only libretranslate's own pins may
+  conflict. That doesn't prove the app works: Flask-Babel 3.1.0 passed it and
+  still crashed on Flask 3. After any change, build, run it with
+  `LT_LOAD_ONLY=en,uk` and send a `/translate` with the worker's payload
+  (`q` as a list, `source: auto`, `format: text`). Drop overrides that a new
+  upstream release already ships.
+
 ## Security notes
 
 - `/images/{name}` validates the filename against a strict

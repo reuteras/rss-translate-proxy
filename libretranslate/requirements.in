@@ -1,0 +1,13 @@
+# Newer versions of packages in LibreTranslate's venv that have advisories
+# fixed after upstream's pins (v1.10.0 pins Flask 2.2.5, Werkzeug 2.3.8,
+# waitress 2.1.2, requests 2.31.0). Werkzeug 3 needs Flask 3, which needs
+# newer itsdangerous and blinker, and Flask-Babel 4: 3.1.0 imports
+# flask.helpers.locked_cached_property, removed in Flask 2.3. Installed with --no-deps on top of
+# upstream's venv; requirements.txt is compiled from this file.
+flask==3.1.3
+werkzeug==3.1.9
+itsdangerous==2.2.0
+blinker==1.9.0
+flask-babel==4.0.0
+waitress==3.0.2
+requests==2.34.2
