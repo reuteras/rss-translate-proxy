@@ -1,4 +1,4 @@
-FROM ghcr.io/astral-sh/uv:0.13.14@sha256:c27ad011934a5ce853963fef628d402706dac38f6621bf9ccdae416e8fb225e8 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
 
 # Build stage: install a uv-managed Python (python-build-standalone) and the
 # venv. python-build-standalone and the manylinux wheels target an old glibc,
@@ -46,7 +46,7 @@ COPY app.py worker.py config.yaml ./
 # ships upstream fixes quickly, so scanners report far fewer CVEs than for the
 # Debian-based distroless images. python-build-standalone links its own
 # OpenSSL, SQLite, zlib, libffi, etc. statically.
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:4f076ea9e26eb05353ab8aa0af7c43f0f6086152a52dc30b212dbdd7147565c3 AS runtime
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:a6de5304f0918018c49bb04bc21f39e6ca8495b5dca2db3a4afe2ae85b466763 AS runtime
 
 # The venv's python is a symlink to the interpreter, so it must keep its path.
 COPY --from=build /python /python
