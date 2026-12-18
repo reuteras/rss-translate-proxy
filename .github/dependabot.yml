@@ -10,9 +10,18 @@ updates:
     cooldown:
       default-days: 7
     groups:
+      # uv only runs in the build stage (a dev tool, like the uv dev group);
+      # auto-merged. A group takes the dependencies that match it first.
+      uv-image:
+        patterns:
+          - "astral-sh/uv"
+          - "ghcr.io/astral-sh/uv"
       docker-deps:
         patterns:
           - "*"
+        exclude-patterns:
+          - "astral-sh/uv"
+          - "ghcr.io/astral-sh/uv"
 
   - package-ecosystem: "github-actions"
     directory: "/"
