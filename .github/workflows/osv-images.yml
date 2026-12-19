@@ -11,7 +11,7 @@
 # The libretranslate image is not scanned here: it fails constantly on
 # upstream packages we can't fix, and it is covered by scanning elsewhere.
 #
-# The osv-scanner image is pinned in .github/osv-scanner/Dockerfile so that
+# The osv-scanner image is pinned in ci/osv-scanner/Dockerfile so that
 # Dependabot keeps its tag and digest up to date.
 
 name: osv-images
@@ -26,7 +26,7 @@ name: osv-images
     paths:
       - "Dockerfile"
       - ".github/workflows/osv-images.yml"
-      - ".github/osv-scanner/Dockerfile"
+      - "ci/osv-scanner/Dockerfile"
   workflow_dispatch:
 
 permissions: {}
@@ -64,7 +64,7 @@ jobs:
           DOCKERFILE: ${{ matrix.dockerfile }}
         run: |
           set -euo pipefail
-          scanner=$(sed -n 's/^FROM //p' .github/osv-scanner/Dockerfile)
+          scanner=$(sed -n 's/^FROM //p' ci/osv-scanner/Dockerfile)
           rc=0
           docker run --rm -v "$RUNNER_TEMP:/work" "$scanner" scan image \
             --archive /work/image.tar --format json --output-file /work/result.json || rc=$?
