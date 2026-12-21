@@ -4,7 +4,7 @@
 # 3.0.22. The nightly server-bin run rebuilds this image without cache.
 # Pinned to a release tag, so the version is visible, plus its digest; new
 # releases arrive as Dependabot PRs.
-FROM docker.io/libretranslate/libretranslate:v1.10.0@sha256:6cf78d417741c979a12ba4f9731284b1e66066dc090c8c810174a442e0926ba2
+FROM docker.io/libretranslate/libretranslate:v1.11.0@sha256:0fc2e45e252c94adb64046e8f21a6635f860bdeceeff1a15283434a7b7f98c30
 
 USER 0
 # hadolint ignore=DL3005
