@@ -1,5 +1,7 @@
 # rss-translate-proxy
 
+<img src="assets/logo.png" alt="rss-translate-proxy icon" width="96">
+
 A small proxy that fetches RSS/Atom feeds, translates each item into a target
 language, and re-serves them as a clean RSS feed. Useful for reading
 non-English sources (e.g. threat-intel feeds) in your regular RSS reader,

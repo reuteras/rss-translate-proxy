@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>rss-translate-proxy</title>
+  <rect width="512" height="512" fill="#7a3e00"/>
+  <rect x="64" y="80" width="264" height="208" rx="28" fill="#ffffff"/>
+  <path d="M112 280 V352 L184 280 Z" fill="#ffffff"/>
+  <circle cx="136" cy="236" r="20" fill="#e4572e"/>
+  <path d="M124 180 A68 68 0 0 1 192 248 M124 128 A120 120 0 0 1 244 248" fill="none" stroke="#e4572e" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="212" y="244" width="248" height="168" rx="32" fill="#7a3e00"/>
+  <rect x="228" y="260" width="220" height="140" rx="24" fill="#f5b83d"/>
+  <path d="M404 390 V452 L340 390 Z" fill="#f5b83d"/>
+  <path d="M276 308 H400 M276 354 H360" fill="none" stroke="#7a3e00" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
