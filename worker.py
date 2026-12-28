@@ -4,6 +4,7 @@ import html
 import os
 import re
 import socket
+import sqlite3
 import sys
 import time
 from collections.abc import Callable
@@ -19,6 +20,7 @@ from app import (
     DEEPL_ENDPOINT,
     LIBRETRANSLATE_API_KEY,
     LIBRETRANSLATE_ENDPOINT,
+    FeedConfig,
     _render_text_with_pre,
     build_entry_detail_html,
     build_feed_index_html,
@@ -32,6 +34,10 @@ from app import (
     entry_slug,
     entry_text,
     feed_cache_put,
+    feed_status_get,
+    feed_status_update,
+    full_text_cache_get,
+    full_text_cache_put,
     pick_item_id,
     protect_breaks,
     protect_iocs,
@@ -332,12 +338,16 @@ def fetch_full_text_via_api(feed_cfg, entry: Any) -> str:
         return str(text)
 
 
-def deepl_translate_sync(texts: list[str], target_lang: str) -> list[str]:
+def deepl_translate_sync(
+    texts: list[str], source_lang: str, target_lang: str
+) -> list[str]:
     if not DEEPL_API_KEY:
         raise RuntimeError("DEEPL_API_KEY not set")
 
     headers = {"Authorization": f"DeepL-Auth-Key {DEEPL_API_KEY}"}
-    payload = {"text": texts, "target_lang": target_lang}
+    payload: dict[str, Any] = {"text": texts, "target_lang": target_lang}
+    if source_lang and source_lang.lower() != "auto":
+        payload["source_lang"] = source_lang.upper()
 
     with httpx2.Client(timeout=30) as client:
         r = client.post(DEEPL_ENDPOINT, json=payload, headers=headers)
@@ -404,12 +414,14 @@ def libretranslate_sync(
         raise RuntimeError("LibreTranslate response missing translatedText")
 
 
-def translate_text(text: str, target_lang: str) -> tuple[str, str]:
+def translate_text(text: str, source_lang: str, target_lang: str) -> tuple[str, str]:
     """Translate one text. Returns (translation, engine that produced it)."""
     provider = (CFG.translation_provider or "deepl").lower()
     if provider == "deepl":
         try:
-            return _translate_with_chunking_deepl(text, target_lang), "deepl"
+            return _translate_with_chunking_deepl(
+                text, source_lang, target_lang
+            ), "deepl"
         except _DeepLQuotaExceeded:
             log_once("deepl quota exceeded; falling back to libretranslate")
         except RuntimeError as e:
@@ -421,7 +433,7 @@ def translate_text(text: str, target_lang: str) -> tuple[str, str]:
             "LibreTranslate not ready (languages endpoint timeout)"
         )
     # LibreTranslate expects lower-case language codes like 'uk' and 'en'
-    lt_source = (CFG.source_lang or "auto").lower()
+    lt_source = (source_lang or "auto").lower()
     return (
         _translate_with_chunking(text, lt_source, target_lang.lower()),
         "libretranslate",
@@ -482,33 +494,39 @@ def _translate_with_chunking(text: str, source_lang: str, target_lang: str) -> s
     )
 
 
-def _translate_with_chunking_deepl(text: str, target_lang: str) -> str:
+def _translate_with_chunking_deepl(
+    text: str, source_lang: str, target_lang: str
+) -> str:
     # DeepL request limit is 128KiB; keep a safe byte budget
     return _translate_chunks(
         _chunk_text_bytes(text, limit_bytes=CFG.deepl_chunk_bytes),
         "deepl",
-        lambda chunk: deepl_translate_sync([chunk], target_lang),
+        lambda chunk: deepl_translate_sync([chunk], source_lang, target_lang),
     )
 
 
-def _translate_protected(text: str, target_lang: str) -> tuple[str, str]:
+def _translate_protected(
+    text: str, source_lang: str, target_lang: str
+) -> tuple[str, str]:
     """Translate text with IOCs, line breaks and markers kept intact."""
     protected, iocs = protect_iocs(text) if CFG.preserve_iocs else (text, {})
     protected, markers = protect_markers(protect_breaks(protected))
-    translated, engine = translate_text(protected, target_lang)
+    translated, engine = translate_text(protected, source_lang, target_lang)
     translated = restore_breaks(restore_markers(translated, markers))
     return restore_iocs(translated, iocs), engine
 
 
 def _translate_item(
-    feed_id: str, title: str, desc: str, target_lang: str
+    feed_id: str, title: str, desc: str, source_lang: str, target_lang: str
 ) -> tuple[str, str, str]:
     """Translate one item with retries. Returns (title, description, engine)."""
     max_attempts = 5
     for attempt in range(1, max_attempts + 1):
         try:
-            t_title, title_engine = _translate_protected(title, target_lang)
-            t_desc, desc_engine = _translate_protected(desc, target_lang)
+            t_title, title_engine = _translate_protected(
+                title, source_lang, target_lang
+            )
+            t_desc, desc_engine = _translate_protected(desc, source_lang, target_lang)
             # The engines differ when the DeepL quota runs out in between.
             engine = "+".join(sorted({title_engine, desc_engine}))
             return t_title, t_desc, engine
@@ -526,16 +544,77 @@ def _translate_item(
     raise AssertionError("unreachable")
 
 
-def translate_feed(feed_cfg) -> int:
+def get_full_text(feed_cfg: FeedConfig, entry: Any, link: str) -> str:
+    """The article text, fetched again only when the feed entry or the feed's
+    config changes, or after cache.refresh_seconds."""
+    updated = str(entry.get("updated") or entry.get("published") or "")
+    key = text_hash(repr(feed_cfg), link, *entry_text(entry), updated)
+    cached = full_text_cache_get(CFG.sqlite_path, key)
+    if cached and time.time() - cached[0] < CFG.refresh_seconds:
+        return cached[1]
+    try:
+        if feed_cfg.full_content_api_url_template:
+            text = fetch_full_text_via_api(feed_cfg, entry)
+        else:
+            text = fetch_full_text(link)
+    except Exception as e:
+        if not cached:
+            raise
+        log(f"feed={feed_cfg.id} full-content fetch failed, using cached text: {e}")
+        return cached[1]
+    if text:
+        full_text_cache_put(CFG.sqlite_path, key, text)
+    return text
+
+
+def _feed_fingerprint(feed_cfg: FeedConfig) -> str:
+    """Changes with any setting that affects what a feed renders to."""
+    return text_hash(
+        repr(feed_cfg),
+        CFG.render_version,
+        CFG.original_mode,
+        CFG.base_url,
+        str(CFG.max_chars_per_item),
+        str(CFG.preserve_iocs),
+    )
+
+
+def translate_feed(feed_cfg: FeedConfig) -> int:
+    """Translate and render one feed. Returns the number of new translations;
+    raises if the source can't be fetched or parsed."""
     log(f"feed={feed_cfg.id} fetch start url={feed_cfg.source_url}")
-    parsed = feedparser.parse(feed_cfg.source_url)
-    if parsed.bozo and not parsed.entries:
-        log(f"feed={feed_cfg.id} fetch/parse failed: {parsed.bozo_exception}")
+    now = int(time.time())
+    status = feed_status_get(CFG.sqlite_path, feed_cfg.id)
+    fingerprint = _feed_fingerprint(feed_cfg)
+    # Ask the source for changes only if the last run rendered everything with
+    # the same settings. Still do a full run every refresh_seconds, to pick up
+    # edited articles and to renew entry pages before the TTL purges them.
+    max_age = min(CFG.refresh_seconds, CFG.ttl_seconds // 2)
+    conditional = (
+        status.get("fingerprint") == fingerprint
+        and now - (status.get("rendered_at") or 0) < max_age
+    )
+    parsed = feedparser.parse(
+        feed_cfg.source_url,
+        etag=status.get("etag") if conditional else None,
+        modified=status.get("modified") if conditional else None,
+    )
+    http_status = parsed.get("status", 200)
+    if http_status == 304:
+        log(f"feed={feed_cfg.id} not modified")
+        feed_status_update(
+            CFG.sqlite_path, feed_cfg.id, checked_at=now, success_at=now, error=None
+        )
         return 0
+    if http_status >= 400:
+        raise RuntimeError(f"source returned HTTP {http_status}")
+    if parsed.bozo and not parsed.entries:
+        raise RuntimeError(f"fetch/parse failed: {parsed.bozo_exception}")
 
     entries = parsed.entries[: feed_cfg.item_limit]
     log(f"feed={feed_cfg.id} entries={len(entries)} item_limit={feed_cfg.item_limit}")
 
+    problems: list[str] = []
     to_translate: list[tuple[int, str, str, str]] = []
     # (index, item_id, src_hash, cache_key)
 
@@ -554,10 +633,7 @@ def translate_feed(feed_cfg) -> int:
 
         if feed_cfg.fetch_full_content and link:
             try:
-                if feed_cfg.full_content_api_url_template:
-                    full_text = fetch_full_text_via_api(feed_cfg, entry)
-                else:
-                    full_text = fetch_full_text(str(link))
+                full_text = get_full_text(feed_cfg, entry, str(link))
                 if full_text:
                     log(
                         f"feed={feed_cfg.id} full-content len={len(full_text)} id={item_id}"
@@ -565,6 +641,7 @@ def translate_feed(feed_cfg) -> int:
                     desc = full_text
             except Exception as e:  # noqa: BLE001 - best-effort fetch, log and keep going
                 log(f"feed={feed_cfg.id} full-content fetch failed: {e}")
+                problems.append(f"full-content fetch failed: {e}")
 
         original_title[idx] = title
         original_desc[idx] = desc
@@ -576,7 +653,7 @@ def translate_feed(feed_cfg) -> int:
         clamped_desc[idx] = desc
 
         src_h = text_hash(title, desc)
-        ckey = cache_key_for_item(feed_cfg.id, item_id, src_h, CFG.target_lang)
+        ckey = cache_key_for_item(feed_cfg.id, item_id, src_h, feed_cfg.target_lang)
 
         cached = cache_get(CFG.sqlite_path, ckey)
         if cached:
@@ -598,13 +675,17 @@ def translate_feed(feed_cfg) -> int:
         # throw away (and pay again for) finished translations.
         try:
             t_title, t_desc, engine = _translate_item(
-                feed_cfg.id, clamped_title[idx], clamped_desc[idx], CFG.target_lang
+                feed_cfg.id,
+                clamped_title[idx],
+                clamped_desc[idx],
+                feed_cfg.source_lang,
+                feed_cfg.target_lang,
             )
             cache_put(
                 CFG.sqlite_path,
                 ckey,
                 engine=engine,
-                target_lang=CFG.target_lang,
+                target_lang=feed_cfg.target_lang,
                 src_hash=src_h,
                 translated_title=t_title,
                 translated_desc=t_desc,
@@ -612,9 +693,11 @@ def translate_feed(feed_cfg) -> int:
             written += 1
         except _ProviderUnavailable as e:
             log(f"feed={feed_cfg.id} translation stopped: {e}")
+            problems.append(f"translation stopped: {e}")
             break
         except Exception as e:  # noqa: BLE001 - one bad item shouldn't block the rest
             log(f"feed={feed_cfg.id} translation failed id={item_id}: {e}")
+            problems.append(f"translation failed: {e}")
 
     # Build feed XML from cached translations only and store it
     translated_title: dict[int, str] = {}
@@ -625,7 +708,7 @@ def translate_feed(feed_cfg) -> int:
         desc = clamped_desc.get(idx, "") or original_desc.get(idx, "")
 
         src_h = text_hash(title, desc)
-        ckey = cache_key_for_item(feed_cfg.id, item_id, src_h, CFG.target_lang)
+        ckey = cache_key_for_item(feed_cfg.id, item_id, src_h, feed_cfg.target_lang)
 
         cached = cache_get(CFG.sqlite_path, ckey)
         if not cached:
@@ -678,7 +761,41 @@ def translate_feed(feed_cfg) -> int:
         )
         entry_cache_put(CFG.sqlite_path, feed_cfg.id, slug, entry_html)
 
+    result: dict[str, Any] = {"checked_at": now, "item_count": len(translated_title)}
+    if problems:
+        # No fingerprint: the next run must not stop at "not modified".
+        result |= {
+            "error": _error_summary(problems),
+            "fingerprint": None,
+        }
+    else:
+        result |= {
+            "error": None,
+            "success_at": now,
+            "rendered_at": now,
+            "fingerprint": fingerprint,
+            "etag": parsed.get("etag"),
+            "modified": parsed.get("modified"),
+        }
+    feed_status_update(CFG.sqlite_path, feed_cfg.id, **result)
     return written
+
+
+def _error_summary(problems: list[str]) -> str:
+    more = f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""
+    return clamp(problems[0], 300) + more
+
+
+def _record_feed_error(feed_id: str, error: str) -> None:
+    try:
+        feed_status_update(
+            CFG.sqlite_path,
+            feed_id,
+            checked_at=int(time.time()),
+            error=clamp(error, 300),
+        )
+    except sqlite3.Error as e:
+        log(f"feed={feed_id} status write failed: {e}")
 
 
 def run_once() -> None:
@@ -697,6 +814,7 @@ def run_once() -> None:
             written = translate_feed(f)
         except Exception as e:  # noqa: BLE001 - one bad feed shouldn't stop the rest
             log(f"feed={f.id} failed: {type(e).__name__}: {e}")
+            _record_feed_error(f.id, f"{type(e).__name__}: {e}")
             written = 0
         total += written
         log(f"feed={f.id} translated={written}")

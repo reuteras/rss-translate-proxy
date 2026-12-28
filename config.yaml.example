@@ -7,6 +7,8 @@ translation:
   provider: "deepl"          # deepl | libretranslate
   source_lang: "auto"        # auto | uk | en | ...
   target_lang: "EN"          # DeepL target language
+                             # (both can be overridden per feed; for LibreTranslate,
+                             # LT_LOAD_ONLY in docker-compose.yml must include them)
   max_chars_per_item: 15000  # safety bound
   preserve_iocs: true        # keep URLs, hashes, CVEs unchanged
   poll_seconds: 3600         # worker polling interval
@@ -20,6 +22,8 @@ translation:
 cache:
   sqlite_path: "data/cache.sqlite3"
   ttl_seconds: 2592000       # 30 days; translated entries older than this can be purged
+  refresh_seconds: 86400     # unchanged feeds and articles are skipped, but fully
+                             # re-fetched after this long to pick up edits
   image_dir: "data/images"   # where extracted images are stored
   render_version: "v1"       # bump to rebuild feed XML without retranslation
   purge_enabled: true        # disable to keep translations indefinitely
@@ -28,6 +32,9 @@ feeds:
   - id: "certua"
     name: "CERT-UA (English)"
     source_url: "https://cert.gov.ua/api/articles/rss"
+    # Optional, default to the values under translation:
+    # source_lang: "uk"
+    # target_lang: "EN"
     item_limit: 30
     fetch_full_content: true
     # Optional: fetch full content via JSON API instead of the article link

@@ -37,6 +37,9 @@ falls back to LibreTranslate automatically.
   addresses are protected from mangling during translation.
 - Optional full-content fetching: pull the full article (via its link or a
   per-feed JSON/XML API) instead of translating just the feed summary.
+- Per-feed source and target languages, defaulting to the global ones.
+- Unchanged feeds (ETag/Last-Modified) and articles aren't downloaded again
+  until `cache.refresh_seconds` has passed.
 - Original text is kept in the output feed (`original_mode: text | link | none`).
 - Embedded images (including inline `data:` URIs) are extracted and re-served
   locally under `/images/`.
@@ -82,7 +85,9 @@ uv run python worker.py
 ## Endpoints
 
 - `GET /` — service info and list of available feeds.
-- `GET /healthz` — health check.
+- `GET /healthz` — liveness check of the web app.
+- `GET /status` — per feed: last check, last success, number of items and the
+  current error, if any.
 - `GET /feeds/{feed_id}.xml` — translated RSS feed for the given feed id.
 - `GET /feeds/{feed_id}` — browser-readable list of the feed's translated
   entries. Each entry's title still links to the original article; a
@@ -96,6 +101,7 @@ uv run python worker.py
 ```sh
 just lock          # regenerate uv.lock
 just lock-update    # upgrade and regenerate uv.lock
+just test          # run the unit tests
 just bump-render-version  # bump cache.render_version to force feed XML rebuild
 ```
 
