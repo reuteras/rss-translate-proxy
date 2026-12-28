@@ -38,6 +38,7 @@ from app import (
     feed_status_update,
     full_text_cache_get,
     full_text_cache_put,
+    looks_like_html,
     pick_item_id,
     protect_breaks,
     protect_iocs,
@@ -116,6 +117,17 @@ class _TextExtractor(HTMLParser):
         "h4",
         "h5",
         "h6",
+        "article",
+        "blockquote",
+        "dd",
+        "dl",
+        "dt",
+        "figcaption",
+        "figure",
+        "hr",
+        "section",
+        "table",
+        "tr",
     }
 
     def __init__(self) -> None:
@@ -131,6 +143,8 @@ class _TextExtractor(HTMLParser):
             self._newline()
         elif tag in self._BLOCK_TAGS:
             self._newline()
+        elif tag in ("td", "th"):
+            self._add_text(" ")
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "pre":
@@ -142,16 +156,23 @@ class _TextExtractor(HTMLParser):
             self._newline()
 
     def handle_data(self, data: str) -> None:
-        if not data or data.isspace():
-            return
         if self._in_pre:
             self._parts.append(data)
         else:
-            self._parts.append(re.sub(r"\s+", " ", data.strip()))
+            self._add_text(re.sub(r"\s+", " ", data))
+
+    def _add_text(self, text: str) -> None:
+        """Add text with single spaces, and none at the start of a line."""
+        if not self._parts or self._parts[-1][-1:].isspace():
+            text = text.lstrip()
+        if text:
+            self._parts.append(text)
 
     def _newline(self) -> None:
         if not self._parts:
             return
+        if not self._in_pre:
+            self._parts[-1] = self._parts[-1].rstrip(" ")
         if self._parts[-1] != "\n":
             self._parts.append("\n")
 
@@ -544,11 +565,16 @@ def _translate_item(
     raise AssertionError("unreachable")
 
 
+# Raise this when a code change alters text extraction or rendering, so that
+# cached articles and unchanged (HTTP 304) feeds are processed again.
+CONTENT_REVISION = "2"
+
+
 def get_full_text(feed_cfg: FeedConfig, entry: Any, link: str) -> str:
     """The article text, fetched again only when the feed entry or the feed's
     config changes, or after cache.refresh_seconds."""
     updated = str(entry.get("updated") or entry.get("published") or "")
-    key = text_hash(repr(feed_cfg), link, *entry_text(entry), updated)
+    key = text_hash(CONTENT_REVISION, repr(feed_cfg), link, *entry_text(entry), updated)
     cached = full_text_cache_get(CFG.sqlite_path, key)
     if cached and time.time() - cached[0] < CFG.refresh_seconds:
         return cached[1]
@@ -570,6 +596,7 @@ def get_full_text(feed_cfg: FeedConfig, entry: Any, link: str) -> str:
 def _feed_fingerprint(feed_cfg: FeedConfig) -> str:
     """Changes with any setting that affects what a feed renders to."""
     return text_hash(
+        CONTENT_REVISION,
         repr(feed_cfg),
         CFG.render_version,
         CFG.original_mode,
@@ -620,6 +647,7 @@ def translate_feed(feed_cfg: FeedConfig) -> int:
 
     original_title: dict[int, str] = {}
     original_desc: dict[int, str] = {}
+    original_desc_html: dict[int, str] = {}
     original_link: dict[int, str] = {}
     clamped_title: dict[int, str] = {}
     clamped_desc: dict[int, str] = {}
@@ -631,6 +659,12 @@ def translate_feed(feed_cfg: FeedConfig) -> int:
         title, desc = entry_text(entry)
         link = getattr(entry, "link", None) or entry.get("link") or ""
 
+        # What the feed shows as the original: the source's own HTML, or the
+        # rendered article text.
+        desc_for_feed = desc
+        if looks_like_html(desc):
+            desc = html_to_text(desc)
+
         if feed_cfg.fetch_full_content and link:
             try:
                 full_text = get_full_text(feed_cfg, entry, str(link))
@@ -639,12 +673,15 @@ def translate_feed(feed_cfg: FeedConfig) -> int:
                         f"feed={feed_cfg.id} full-content len={len(full_text)} id={item_id}"
                     )
                     desc = full_text
+                    desc_for_feed = _render_text_with_pre(full_text)
             except Exception as e:  # noqa: BLE001 - best-effort fetch, log and keep going
                 log(f"feed={feed_cfg.id} full-content fetch failed: {e}")
                 problems.append(f"full-content fetch failed: {e}")
 
         original_title[idx] = title
-        original_desc[idx] = desc
+        original_desc[idx] = desc_for_feed
+        # Escaped, so the HTML page never embeds untrusted markup directly.
+        original_desc_html[idx] = _render_text_with_pre(desc)
         original_link[idx] = str(link) if link else ""
 
         title = clamp(title, CFG.max_chars_per_item)
@@ -705,7 +742,7 @@ def translate_feed(feed_cfg: FeedConfig) -> int:
     for idx, entry in enumerate(entries):
         item_id = pick_item_id(entry)
         title = clamped_title.get(idx, "") or original_title.get(idx, "")
-        desc = clamped_desc.get(idx, "") or original_desc.get(idx, "")
+        desc = clamped_desc.get(idx, "")
 
         src_h = text_hash(title, desc)
         ckey = cache_key_for_item(feed_cfg.id, item_id, src_h, feed_cfg.target_lang)
@@ -715,15 +752,6 @@ def translate_feed(feed_cfg: FeedConfig) -> int:
             continue
         translated_title[idx] = cached.get("translated_title") or ""
         translated_desc[idx] = cached.get("translated_desc") or ""
-
-    # Original text may still contain raw HTML from the source feed; render it
-    # through the same escaping pipeline used for translated text so the HTML
-    # page never embeds untrusted markup directly.
-    original_desc_html: dict[int, str] = {}
-    for idx in translated_title:
-        raw = original_desc.get(idx, "")
-        if raw:
-            original_desc_html[idx] = _render_text_with_pre(html_to_text(raw))
 
     entry_slugs = {idx: entry_slug(item_ids[idx]) for idx in translated_title}
 

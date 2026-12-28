@@ -392,8 +392,8 @@ ensure_db(CFG.sqlite_path)
 # IOC/indicator preservation
 # ----------------------------
 IOC_PATTERNS = [
-    # URLs
-    r"https?://[^\s<>\"]+",
+    # URLs; stop before "]]]", which ends an image marker
+    r"https?://(?:(?!\]\]\])[^\s<>\"])+",
     # CVE IDs
     r"\bCVE-\d{4}-\d{4,7}\b",
     # Hex hashes (md5/sha1/sha256 etc. simple heuristic)
@@ -477,6 +477,19 @@ def pick_item_id(entry: Any) -> str:
     return f"{title}|{published}"
 
 
+# Known tags only, so that plain text like "vector<int>" doesn't count as HTML.
+_HTML_TAG_RE = re.compile(
+    r"</?(?:a|article|b|blockquote|br|code|dd|div|dl|dt|em|figcaption|figure|font|"
+    r"h[1-6]|hr|i|iframe|img|li|ol|p|pre|script|section|small|span|strong|style|"
+    r"sub|sup|table|tbody|td|th|thead|tr|u|ul)(?:\s[^>]*)?/?>",
+    re.IGNORECASE,
+)
+
+
+def looks_like_html(text: str) -> bool:
+    return bool(_HTML_TAG_RE.search(text or ""))
+
+
 def entry_text(entry: Any) -> tuple[str, str]:
     title = (getattr(entry, "title", "") or entry.get("title", "") or "").strip()
 
@@ -492,9 +505,11 @@ def entry_text(entry: Any) -> tuple[str, str]:
         except KeyError, IndexError, AttributeError, TypeError:
             pass
 
-    # Unescape HTML entities but keep HTML tags intact (RSS readers can render)
+    # Unescape entities in plain or double-escaped text. In real HTML they must
+    # stay: "&lt;script&gt;" is text there, and unescaping makes it a tag.
     title = html.unescape(title)
-    desc = html.unescape(desc)
+    if not looks_like_html(desc):
+        desc = html.unescape(desc)
     return title, desc
 
 
