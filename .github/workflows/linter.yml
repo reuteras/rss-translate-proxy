@@ -55,12 +55,23 @@ jobs:
           VALIDATE_JSON_PRETTIER: false
           VALIDATE_YAML_PRETTIER: false
 
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run unit tests
+        run: pipx run uv==0.14.0 run --frozen python -W ignore::ResourceWarning -m unittest -v
+
   # The required check (ruleset required-checks) that Dependabot auto-merge
   # waits for; see dev-docs docs/github.md.
   checks-passed:
     name: Checks passed
     if: always()
-    needs: [build]
+    needs: [build, test]
     runs-on: ubuntu-latest
     permissions: {}
     steps:

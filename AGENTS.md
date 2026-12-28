@@ -38,7 +38,9 @@ Follow the "less is safer" posture in the user's global CLAUDE.md:
 - If a change alters how feed XML is rendered (not just translation logic),
   bump `cache.render_version` (or remind the user to run
   `just bump-render-version`) — the feed cache is keyed on it, so stale XML
-  won't otherwise be rebuilt.
+  won't otherwise be rebuilt. The worker skips unchanged feeds (HTTP 304), so
+  a new setting that affects rendering must also go into `_feed_fingerprint`
+  in `worker.py` (fields of `FeedConfig` are included automatically).
 
 ## Translation-sensitive code
 
@@ -50,17 +52,19 @@ Follow the "less is safer" posture in the user's global CLAUDE.md:
   a broken marker regex silently corrupts feed content rather than erroring.
 - `worker.py` chunks text before sending to translation providers
   (`_chunk_text` for LibreTranslate, `_chunk_text_bytes` for DeepL's 128KiB
-  request limit). Preserve chunk-then-rejoin behavior if you change
+  request limit). They split at single line breaks, because `protect_breaks`
+  leaves no blank lines. Preserve chunk-then-rejoin behavior if you change
   provider calls.
 - DeepL quota exhaustion (`_DeepLQuotaExceeded`) triggers an automatic
-  fallback to LibreTranslate in `translate_sync` — don't remove this without
+  fallback to LibreTranslate in `translate_text` — don't remove this without
   discussing it, it's a deliberate resilience feature.
 
 ## Testing changes
 
-There is no test suite. Verify changes by running the app and worker
-locally or via `docker compose up`, and checking `/feeds/<id>.xml` output
-and worker logs. Run `ruff check .` before considering Python changes done.
+Run `just test` (stdlib `unittest`, in `tests/`; no network or `config.yaml`
+needed) and add a test for each bug fixed. For changes to fetching or provider
+calls, also run the app and worker locally or via `docker compose up`, and
+check `/feeds/<id>.xml`, `/status` and the worker logs. Run `ruff check .` before considering Python changes done.
 
 ## LibreTranslate image
 

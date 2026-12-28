@@ -1,3 +1,4 @@
+import calendar
 import hashlib
 import html
 import mimetypes
@@ -6,6 +7,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import yaml
@@ -30,6 +32,8 @@ class FeedConfig:
     id: str
     name: str
     source_url: str
+    source_lang: str = "auto"
+    target_lang: str = "EN"
     item_limit: int = 30
     fetch_full_content: bool = False
     full_content_api_url_template: str = ""
@@ -55,6 +59,7 @@ class AppConfig:
     full_content_timeout_seconds: int
     sqlite_path: str
     ttl_seconds: int
+    refresh_seconds: int
     cache_purge_enabled: bool
     image_dir: str
     lt_chunk_chars: int
@@ -71,6 +76,8 @@ def load_config(path: str = "config.yaml") -> AppConfig:
     server = cfg.get("server", {})
     translation = cfg.get("translation", {})
     cache = cfg.get("cache", {})
+    source_lang = str(translation.get("source_lang", "auto")).lower()
+    target_lang = str(translation.get("target_lang", "EN")).upper()
 
     feeds_cfg = []
     for fcfg in cfg.get("feeds", []):
@@ -79,6 +86,8 @@ def load_config(path: str = "config.yaml") -> AppConfig:
                 id=str(fcfg["id"]).strip(),
                 name=str(fcfg.get("name", fcfg["id"])).strip(),
                 source_url=str(fcfg["source_url"]).strip(),
+                source_lang=str(fcfg.get("source_lang", source_lang)).strip().lower(),
+                target_lang=str(fcfg.get("target_lang", target_lang)).strip().upper(),
                 item_limit=int(fcfg.get("item_limit", 30)),
                 fetch_full_content=bool(
                     fcfg.get(
@@ -107,8 +116,8 @@ def load_config(path: str = "config.yaml") -> AppConfig:
         port=int(server.get("port", 8086)),
         base_url=str(server.get("base_url", "")).rstrip("/"),
         translation_provider=str(translation.get("provider", "deepl")).lower(),
-        source_lang=str(translation.get("source_lang", "auto")).lower(),
-        target_lang=str(translation.get("target_lang", "EN")).upper(),
+        source_lang=source_lang,
+        target_lang=target_lang,
         max_chars_per_item=int(translation.get("max_chars_per_item", 15000)),
         preserve_iocs=bool(translation.get("preserve_iocs", True)),
         poll_seconds=int(translation.get("poll_seconds", 60 * 60)),
@@ -119,6 +128,7 @@ def load_config(path: str = "config.yaml") -> AppConfig:
         ),
         sqlite_path=str(cache.get("sqlite_path", "data/cache.sqlite3")),
         ttl_seconds=int(cache.get("ttl_seconds", 60 * 60 * 24 * 30)),
+        refresh_seconds=int(cache.get("refresh_seconds", 60 * 60 * 24)),
         cache_purge_enabled=bool(cache.get("purge_enabled", True)),
         image_dir=str(cache.get("image_dir", "data/images")),
         lt_chunk_chars=int(translation.get("lt_chunk_chars", 2000)),
@@ -132,8 +142,7 @@ def load_config(path: str = "config.yaml") -> AppConfig:
 CFG = load_config()
 DEEPL_API_KEY = os.environ.get("DEEPL_API_KEY", "").strip()
 if not DEEPL_API_KEY and CFG.translation_provider == "deepl":
-    # You can still start the service, but requests will fail until key is set.
-    print("WARNING: DEEPL_API_KEY is not set. Translation requests will fail.")
+    print("WARNING: DEEPL_API_KEY is not set. Falling back to LibreTranslate.")
 if not LIBRETRANSLATE_API_KEY and CFG.translation_provider == "libretranslate":
     print("WARNING: LIBRETRANSLATE_API_KEY is not set. Translation requests may fail.")
 
@@ -180,6 +189,30 @@ def ensure_db(path: str) -> None:
                 updated_at INTEGER NOT NULL,
                 html TEXT NOT NULL,
                 PRIMARY KEY (feed_id, slug)
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS full_text_cache (
+                cache_key TEXT PRIMARY KEY,
+                fetched_at INTEGER NOT NULL,
+                text TEXT NOT NULL
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS feed_status (
+                feed_id TEXT PRIMARY KEY,
+                checked_at INTEGER,
+                success_at INTEGER,
+                rendered_at INTEGER,
+                item_count INTEGER,
+                error TEXT,
+                fingerprint TEXT,
+                etag TEXT,
+                modified TEXT
             )
             """
         )
@@ -287,11 +320,68 @@ def entry_cache_put(path: str, feed_id: str, slug: str, html_content: str) -> No
         con.commit()
 
 
+def full_text_cache_get(path: str, cache_key: str) -> tuple[int, str] | None:
+    """Returns (fetched_at, text)."""
+    with sqlite3.connect(path) as con:
+        return con.execute(
+            "SELECT fetched_at, text FROM full_text_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+
+
+def full_text_cache_put(path: str, cache_key: str, text: str) -> None:
+    with sqlite3.connect(path) as con:
+        con.execute(
+            """
+            INSERT OR REPLACE INTO full_text_cache (cache_key, fetched_at, text)
+            VALUES (?, ?, ?)
+            """,
+            (cache_key, int(time.time()), text),
+        )
+        con.commit()
+
+
+def feed_status_get(path: str, feed_id: str) -> dict[str, Any]:
+    with sqlite3.connect(path) as con:
+        con.row_factory = sqlite3.Row
+        row = con.execute(
+            "SELECT * FROM feed_status WHERE feed_id = ?", (feed_id,)
+        ).fetchone()
+        return dict(row) if row else {}
+
+
+def feed_status_update(path: str, feed_id: str, **fields: Any) -> None:
+    """Set the given feed_status columns and leave the others as they are."""
+    row = {**feed_status_get(path, feed_id), **fields, "feed_id": feed_id}
+    with sqlite3.connect(path) as con:
+        con.execute(
+            """
+            INSERT OR REPLACE INTO feed_status
+            (feed_id, checked_at, success_at, rendered_at, item_count, error,
+             fingerprint, etag, modified)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                feed_id,
+                row.get("checked_at"),
+                row.get("success_at"),
+                row.get("rendered_at"),
+                row.get("item_count"),
+                row.get("error"),
+                row.get("fingerprint"),
+                row.get("etag"),
+                row.get("modified"),
+            ),
+        )
+        con.commit()
+
+
 def cache_purge_old(path: str, ttl_seconds: int) -> None:
     cutoff = int(time.time()) - ttl_seconds
     with sqlite3.connect(path) as con:
         con.execute("DELETE FROM translations WHERE created_at < ?", (cutoff,))
         con.execute("DELETE FROM entry_cache WHERE updated_at < ?", (cutoff,))
+        con.execute("DELETE FROM full_text_cache WHERE fetched_at < ?", (cutoff,))
         con.commit()
 
 
@@ -572,6 +662,17 @@ def _render_text_with_pre(text: str, headings: list[str] | None = None) -> str:
     return "\n".join(rendered).strip()
 
 
+def _entry_datetime(entry: Any) -> datetime | None:
+    """The entry's publication (else update) time; feedparser gives UTC tuples."""
+    parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not parsed:
+        return None
+    try:
+        return datetime.fromtimestamp(calendar.timegm(parsed), tz=UTC)
+    except ValueError, OverflowError, OSError:
+        return None
+
+
 def build_translated_feed_xml(
     feed_cfg: FeedConfig,
     entries: list[Any],
@@ -584,8 +685,8 @@ def build_translated_feed_xml(
     fg = FeedGenerator()
     fg.title(feed_cfg.name)
     fg.link(href=feed_cfg.source_url, rel="alternate")
-    fg.description(f"Translated to {CFG.target_lang} from: {feed_cfg.source_url}")
-    fg.language("en")
+    fg.description(f"Translated to {feed_cfg.target_lang} from: {feed_cfg.source_url}")
+    fg.language(feed_cfg.target_lang.lower())
 
     for idx, entry in enumerate(entries):
         t_title = translated_title.get(idx, "")
@@ -597,7 +698,8 @@ def build_translated_feed_xml(
         item_desc = original_desc.get(idx, "")
         item_link = original_link.get(idx, "")
 
-        fe = fg.add_entry()
+        # feedgen prepends by default, which would reverse the source order.
+        fe = fg.add_entry(order="append")
         fe.id(pick_item_id(entry))
 
         link = (
@@ -608,9 +710,9 @@ def build_translated_feed_xml(
         )
         fe.link(href=str(link))
 
-        pub = getattr(entry, "published_parsed", None) or entry.get("published_parsed")
-        if pub:
-            pass
+        published = _entry_datetime(entry)
+        if published:
+            fe.pubDate(published)
 
         fe.title(t_title or item_title)
 
@@ -619,7 +721,8 @@ def build_translated_feed_xml(
             rendered_desc = _render_text_with_pre(
                 t_desc, headings=feed_cfg.full_content_extract_sections
             )
-            combined += f"<p><strong>English</strong></p>\n{rendered_desc}\n"
+            label = html.escape(f"Translation ({feed_cfg.target_lang})")
+            combined += f"<p><strong>{label}</strong></p>\n{rendered_desc}\n"
         if CFG.original_mode == "text" and item_desc:
             combined += f"\n<hr/>\n<p><strong>Original</strong></p>\n{item_desc}\n"
         elif CFG.original_mode == "link" and link:
@@ -663,10 +766,10 @@ def _plain_excerpt(text: str, max_chars: int = 220) -> str:
     return clamp(stripped, max_chars)
 
 
-def _html_document(title: str, body_parts: list[str]) -> str:
+def _html_document(title: str, body_parts: list[str], lang: str) -> str:
     parts: list[str] = [
         "<!doctype html>",
-        '<html lang="en">',
+        f'<html lang="{html.escape(lang.lower())}">',
         "<head>",
         '<meta charset="utf-8"/>',
         '<meta name="viewport" content="width=device-width, initial-scale=1"/>',
@@ -737,7 +840,7 @@ def build_feed_index_html(
     if shown == 0:
         body.append("<p>No translated entries yet.</p>")
 
-    return _html_document(feed_cfg.name, body)
+    return _html_document(feed_cfg.name, body, feed_cfg.target_lang)
 
 
 def build_entry_detail_html(
@@ -777,7 +880,7 @@ def build_entry_detail_html(
         )
     body.append("</article>")
 
-    return _html_document(title or feed_cfg.name, body)
+    return _html_document(title or feed_cfg.name, body, feed_cfg.target_lang)
 
 
 CSP_HEADER = "default-src 'none'; img-src * data:; style-src 'unsafe-inline'"
@@ -808,12 +911,42 @@ def root():
         "feeds": [f"/feeds/{f.id}.xml" for f in CFG.feeds],
         "feeds_html": [f"/feeds/{f.id}" for f in CFG.feeds],
         "health": "/healthz",
+        "status": "/status",
     }
 
 
 @app.get("/healthz")
 def healthz():
     return {"ok": True}
+
+
+def _iso_time(ts: int | None) -> str | None:
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat() if ts else None
+
+
+@app.get("/status")
+def status():
+    """What the worker last recorded per feed. /healthz stays a liveness check,
+    so a broken source doesn't mark the web container unhealthy."""
+    feeds = []
+    for f in CFG.feeds:
+        row = feed_status_get(CFG.sqlite_path, f.id)
+        if not row:
+            state = "pending"
+        else:
+            state = "error" if row["error"] else "ok"
+        feeds.append(
+            {
+                "id": f.id,
+                "name": f.name,
+                "state": state,
+                "last_checked": _iso_time(row.get("checked_at")),
+                "last_success": _iso_time(row.get("success_at")),
+                "items": row.get("item_count"),
+                "error": row.get("error"),
+            }
+        )
+    return {"poll_seconds": CFG.poll_seconds, "feeds": feeds}
 
 
 @app.get("/images/{name}")
