@@ -5,10 +5,12 @@ from pathlib import Path
 
 def bump_render_version(path: Path) -> str:
     data = path.read_text(encoding="utf-8")
-    m = re.search(
-        r"^\s*render_version:\s*\"?([A-Za-z0-9._-]+)\"?\s*$", data, re.MULTILINE
+    # Keep a trailing comment, as in config.yaml.example.
+    pattern = (
+        r"^([ \t]*render_version:[ \t]*)[\"']?([A-Za-z0-9._-]+)[\"']?([ \t]*(?:#.*)?)$"
     )
-    current = m.group(1) if m else "v1"
+    m = re.search(pattern, data, re.MULTILINE)
+    current = m.group(2) if m else "v1"
     m2 = re.search(r"^(.*?)(\d+)$", current)
     if m2:
         prefix, num = m2.group(1), int(m2.group(2))
@@ -17,16 +19,11 @@ def bump_render_version(path: Path) -> str:
         new = f"{current}-1"
 
     if m:
-        data = re.sub(
-            r"(^\s*render_version:\s*)\"?[A-Za-z0-9._-]+\"?\s*$",
-            rf"\1\"{new}\"",
-            data,
-            flags=re.MULTILINE,
-        )
+        data = re.sub(pattern, rf'\g<1>"{new}"\g<3>', data, flags=re.MULTILINE)
     else:
         data = re.sub(
-            r"(^cache:\s*$)",
-            rf"\1\n  render_version: \"{new}\"",
+            r"^(cache:[ \t]*(?:#.*)?)$",
+            rf'\g<1>\n  render_version: "{new}"',
             data,
             flags=re.MULTILINE,
         )

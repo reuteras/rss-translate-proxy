@@ -1,3 +1,4 @@
+import calendar
 import hashlib
 import html
 import mimetypes
@@ -6,6 +7,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import yaml
@@ -132,8 +134,7 @@ def load_config(path: str = "config.yaml") -> AppConfig:
 CFG = load_config()
 DEEPL_API_KEY = os.environ.get("DEEPL_API_KEY", "").strip()
 if not DEEPL_API_KEY and CFG.translation_provider == "deepl":
-    # You can still start the service, but requests will fail until key is set.
-    print("WARNING: DEEPL_API_KEY is not set. Translation requests will fail.")
+    print("WARNING: DEEPL_API_KEY is not set. Falling back to LibreTranslate.")
 if not LIBRETRANSLATE_API_KEY and CFG.translation_provider == "libretranslate":
     print("WARNING: LIBRETRANSLATE_API_KEY is not set. Translation requests may fail.")
 
@@ -572,6 +573,17 @@ def _render_text_with_pre(text: str, headings: list[str] | None = None) -> str:
     return "\n".join(rendered).strip()
 
 
+def _entry_datetime(entry: Any) -> datetime | None:
+    """The entry's publication (else update) time; feedparser gives UTC tuples."""
+    parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not parsed:
+        return None
+    try:
+        return datetime.fromtimestamp(calendar.timegm(parsed), tz=UTC)
+    except ValueError, OverflowError, OSError:
+        return None
+
+
 def build_translated_feed_xml(
     feed_cfg: FeedConfig,
     entries: list[Any],
@@ -597,7 +609,8 @@ def build_translated_feed_xml(
         item_desc = original_desc.get(idx, "")
         item_link = original_link.get(idx, "")
 
-        fe = fg.add_entry()
+        # feedgen prepends by default, which would reverse the source order.
+        fe = fg.add_entry(order="append")
         fe.id(pick_item_id(entry))
 
         link = (
@@ -608,9 +621,9 @@ def build_translated_feed_xml(
         )
         fe.link(href=str(link))
 
-        pub = getattr(entry, "published_parsed", None) or entry.get("published_parsed")
-        if pub:
-            pass
+        published = _entry_datetime(entry)
+        if published:
+            fe.pubDate(published)
 
         fe.title(t_title or item_title)
 
