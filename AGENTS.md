@@ -40,7 +40,8 @@ Follow the "less is safer" posture in the user's global CLAUDE.md:
   `just bump-render-version`) — the feed cache is keyed on it, so stale XML
   won't otherwise be rebuilt. The worker skips unchanged feeds (HTTP 304), so
   a new setting that affects rendering must also go into `_feed_fingerprint`
-  in `worker.py` (fields of `FeedConfig` are included automatically).
+  in `worker.py` (fields of `FeedConfig` are included automatically), and a
+  code change to text extraction or rendering must raise `CONTENT_REVISION`.
 
 ## Translation-sensitive code
 

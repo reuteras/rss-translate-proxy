@@ -5,6 +5,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
+from xml.etree import ElementTree
 
 import feedparser
 import yaml
@@ -112,6 +113,44 @@ class TranslateFeedTests(WorkerTestCase):
         self.assertEqual(translate.call_count, 2)
 
 
+class HtmlSummaryTests(WorkerTestCase):
+    def setUp(self):
+        super().setUp()
+        self.translate = self.patch(
+            "worker.translate_text", side_effect=lambda t, *_: (t, "x")
+        )
+
+    def output(self):
+        """The item's description in the feed, and its own page."""
+        xml = app.feed_cache_get(app.CFG.sqlite_path, "a")
+        entry_id = REAL_PARSE(xml.encode()).entries[0].id
+        page = app.entry_cache_get_html(
+            app.CFG.sqlite_path, "a", app.entry_slug(entry_id)
+        )
+        # Not feedparser: it would sanitize the description.
+        return ElementTree.fromstring(xml).findtext("channel/item/description"), page
+
+    def test_html_summary_is_translated_as_text(self):
+        self.source(rss(("One", "<![CDATA[<p>Hi <b>you</b></p><p>two</p>]]>")))
+        worker.translate_feed(self.feed)
+        sent = self.translate.call_args_list[1].args[0]
+        self.assertNotIn("<", sent)
+        feed_html, page = self.output()
+        self.assertIn("<p>\nHi you<br/>two\n</p>", feed_html)
+        self.assertIn("<p>Hi <b>you</b></p>", feed_html)  # the original
+        self.assertNotIn("&lt;", feed_html + page)
+
+    def test_full_text_original_is_rendered(self):
+        self.source(rss(("One", "s")))
+        text = "a <b> c\n\n[[[IMG:http://x/i.png]]]\n\nd"
+        self.patch("worker.fetch_full_text", return_value=text)
+        worker.translate_feed(replace(self.feed, fetch_full_content=True))
+        for output in self.output():
+            self.assertEqual(output.count("a &lt;b&gt; c"), 2)
+            self.assertEqual(output.count('<img src="http://x/i.png"/>'), 2)
+            self.assertNotIn("[[[", output)
+
+
 class RefreshTests(WorkerTestCase):
     def setUp(self):
         super().setUp()
@@ -208,6 +247,36 @@ class TextTests(WorkerTestCase):
             "<p>a</p><SCRIPT type='x'>evil()</SCRIPT ><style>.b{}</style><p>c</p>"
         )
         self.assertEqual(re.sub(r"\s+", " ", text), "a c")
+
+    def test_inline_tags_and_cells_keep_words_apart(self):
+        text = worker.html_to_text(
+            '<p>See <a href="x">http://evil.example/a</a> and <b>bo</b>ld </p>'
+            "<table><tr><td>a.exe</td><td>1.2.3.4</td></tr></table>"
+            "<pre>if x:\n    <span>y</span> <span>z</span></pre>"
+        )
+        self.assertEqual(
+            text,
+            "See http://evil.example/a and bold\na.exe 1.2.3.4\n"
+            "[[[PRE]]]\nif x:\n    y z\n[[[/PRE]]]",
+        )
+
+    def test_image_markers_are_fully_protected(self):
+        text = "[[[IMG:http://x/i.png]]] http://evil[.]com/a"
+        protected, _ = app.protect_markers(app.protect_iocs(text)[0])
+        self.assertEqual(protected, "ZZZMARKER0ZZZ ZZZMARKER1ZZZ")
+        self.patch("worker.translate_text", side_effect=lambda t, *_: (t, "x"))
+        self.assertEqual(worker._translate_protected(text, "auto", "EN")[0], text)
+
+    def test_entities_stay_text_in_html_only(self):
+        def desc(summary):
+            return app.entry_text({"title": "t", "summary": summary})[1]
+
+        self.assertEqual(
+            worker.html_to_text(desc("<p>use &lt;script&gt; &amp; x</p>")),
+            "use <script> & x",
+        )
+        self.assertEqual(desc("a &amp; vector<int>"), "a & vector<int>")
+        self.assertFalse(app.looks_like_html("vector<int> a < b > c <APT28>"))
 
     def test_long_text_is_chunked_and_round_trips(self):
         para = "[[[IMG:http://x/i.png]]]\nSee http://evil.example/a CVE-2026-12345\n"
