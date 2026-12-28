@@ -3,7 +3,7 @@ FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada
 # Build stage: install a uv-managed Python (python-build-standalone) and the
 # venv. python-build-standalone and the manylinux wheels target an old glibc,
 # so they run on the newer glibc of the Wolfi runtime below.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS build
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Distro security updates the base image may lag behind (build stage only).
