@@ -33,7 +33,7 @@ feeds:
     name: "CERT-UA (English)"
     source_url: "https://cert.gov.ua/api/articles/rss"
     # Optional, default to the values under translation:
-    # source_lang: "uk"
+    # source_lang: "uk"      # more reliable than "auto" if the feed has one language
     # target_lang: "EN"
     item_limit: 30
     fetch_full_content: true

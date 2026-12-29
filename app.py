@@ -176,6 +176,12 @@ def ensure_db(path: str) -> None:
             )
             """
         )
+        # NULL for rows written before the column existed; see translation_usable
+        # in worker.py.
+        if "revision" not in {
+            row[1] for row in con.execute("PRAGMA table_info(translations)").fetchall()
+        }:
+            con.execute("ALTER TABLE translations ADD COLUMN revision INTEGER")
         existing_cols = {
             row[1] for row in con.execute("PRAGMA table_info(feed_cache)").fetchall()
         }
@@ -248,8 +254,9 @@ def cache_put(
         con.execute(
             """
             INSERT OR REPLACE INTO translations
-            (cache_key, created_at, engine, target_lang, src_hash, translated_title, translated_desc)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (cache_key, created_at, engine, target_lang, src_hash,
+             translated_title, translated_desc, revision)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 2)
             """,
             (
                 cache_key,
@@ -394,6 +401,9 @@ ensure_db(CFG.sqlite_path)
 IOC_PATTERNS = [
     # URLs; stop before "]]]", which ends an image marker
     r"https?://(?:(?!\]\]\])[^\s<>\"])+",
+    # Defanged URLs and hosts, e.g. hXXps[:]//evil[.]com/x or evil[.]com:8080
+    r"\(?\b(?:[hH][tTxX]{2}[pP][sS]?|[fF][tTxX][pP]|[wW][sS]{1,2})\)?(?:\[:\]|:)//(?:(?!\]\]\])[^\s<>\"])+",
+    r"\b[\w@.-]{1,253}(?:\[\.\]|\(\.\)|\[dot\]|\[@\])(?:(?!\]\]\])[^\s<>\"])+",
     # CVE IDs
     r"\bCVE-\d{4}-\d{4,7}\b",
     # Hex hashes (md5/sha1/sha256 etc. simple heuristic)
@@ -407,35 +417,44 @@ IOC_PATTERNS = [
 ]
 
 
-def protect_iocs(text: str) -> tuple[str, dict[str, str]]:
-    """
-    Replace IOCs with tokens so translation engines are less likely to mangle them.
-    Returns protected_text, token_map.
-    """
-    token_map: dict[str, str] = {}
-    if not text:
-        return text, token_map
-
-    combined = re.compile("|".join(f"({p})" for p in IOC_PATTERNS))
-    i = 0
-
-    def repl(m: re.Match) -> str:
-        nonlocal i
-        original = m.group(0)
-        token = f"__IOC_{i}__"
-        token_map[token] = original
-        i += 1
-        return token
-
-    return combined.sub(repl, text), token_map
+IOC_RE = re.compile("|".join(f"(?:{p})" for p in IOC_PATTERNS))
+_IMG_MARKER = r"\[\[\[IMG(?:URL)?:.*?\]\]\]"
+_IMG_MARKER_RE = re.compile(_IMG_MARKER)
+_PROTECTED_RE = re.compile(f"{_IMG_MARKER}|{IOC_RE.pattern}")
+# Translators may change the case or spacing, or use the Cyrillic letter.
+_TOKEN_RE = re.compile(r"[X\u0425]\s?(\d+)\s?[X\u0425]", re.IGNORECASE)
 
 
-def restore_iocs(text: str, token_map: dict[str, str]) -> str:
-    if not text or not token_map:
+def split_protected(line: str, preserve_iocs: bool) -> tuple[list[str], list[str]]:
+    """Split a line at the parts a translator must not touch (image markers and
+    IOCs). Returns (texts, protected), with one more text than protected parts:
+    texts[0] + protected[0] + texts[1] + ... is the line."""
+    pattern = _PROTECTED_RE if preserve_iocs else _IMG_MARKER_RE
+    texts: list[str] = []
+    protected: list[str] = []
+    pos = 0
+    for m in pattern.finditer(line):
+        texts.append(line[pos : m.start()])
+        protected.append(m.group(0))
+        pos = m.end()
+    texts.append(line[pos:])
+    return texts, protected
+
+
+def join_with_tokens(texts: list[str]) -> str:
+    """The line with X0X, X1X, ... in place of its protected parts."""
+    return texts[0] + "".join(f"X{i}X{t}" for i, t in enumerate(texts[1:]))
+
+
+def restore_tokens(text: str, protected: list[str]) -> str | None:
+    """Put the protected parts back, or return None unless the translator kept
+    every token exactly once."""
+    if not protected:
         return text
-    for token, original in token_map.items():
-        text = text.replace(token, original)
-    return text
+    found = sorted(int(i) for i in _TOKEN_RE.findall(text))
+    if found != list(range(len(protected))):
+        return None
+    return _TOKEN_RE.sub(lambda m: protected[int(m.group(1))], text)
 
 
 # ----------------------------
@@ -520,84 +539,6 @@ def clamp(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
     return text[: max_chars - 1] + "…"
-
-
-def protect_breaks(text: str) -> str:
-    if not text:
-        return ""
-    text = text.replace("\r\n", "\n")
-    # Preserve paragraph and line breaks through translation.
-    text = text.replace("\n\n", "\n<<<PARA>>>\n")
-    text = text.replace("\n", "\n<<<LINE>>>\n")
-    return text
-
-
-def restore_breaks(text: str) -> str:
-    if not text:
-        return ""
-    text = re.sub(r"\s*<<<PARA>>>\s*", "\n\n", text)
-    text = re.sub(r"\s*<<<LINE>>>\s*", "\n", text)
-    return text
-
-
-def protect_markers(text: str) -> tuple[str, dict[str, str]]:
-    if not text:
-        return "", {}
-    tokens: dict[str, str] = {}
-
-    def make_token() -> str:
-        return f"ZZZMARKER{len(tokens)}ZZZ"
-
-    def repl_data_uri(m: re.Match) -> str:
-        key = make_token()
-        tokens[key] = m.group(0)
-        return key
-
-    # Strip large data URIs before translation, restore later.
-    text = re.sub(
-        r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+",
-        repl_data_uri,
-        text,
-    )
-
-    def repl(m: re.Match) -> str:
-        key = make_token()
-        tokens[key] = m.group(0)
-        return key
-
-    text = re.sub(
-        r"\[\[\[(?:/)?PRE\]\]\]|\[\[\[IMGURL:.*?\]\]\]|\[\[\[IMG:.*?\]\]\]|<<<(?:PARA|LINE)>>>|__IOC_\d+__",
-        repl,
-        text,
-    )
-    return text, tokens
-
-
-def restore_markers(text: str, tokens: dict[str, str]) -> str:
-    if not text or not tokens:
-        return text or ""
-
-    # Replace robustly even if translation has added spaces or underscores.
-    def replace_marker(match: re.Match) -> str:
-        idx = match.group(1)
-        key = f"ZZZMARKER{idx}ZZZ"
-        return tokens.get(key, match.group(0))
-
-    text = re.sub(
-        r"Z\s*Z\s*Z\s*M\s*A\s*R\s*K\s*E\s*R\s*(\d+)\s*Z\s*Z\s*Z",
-        replace_marker,
-        text,
-        flags=re.IGNORECASE,
-    )
-    text = re.sub(
-        r"M\s*A\s*R\s*K\s*E\s*R\s*[_\s]*?(\d+)",
-        replace_marker,
-        text,
-        flags=re.IGNORECASE,
-    )
-    for key, val in tokens.items():
-        text = text.replace(key, val)
-    return text
 
 
 def _render_text_with_pre(text: str, headings: list[str] | None = None) -> str:
