@@ -32,7 +32,8 @@ def rss(*items: tuple[str, str]) -> bytes:
 
 
 def fake_translate(text, *_args):
-    return f"T:{text}", "libretranslate"
+    """Marks every line, as the title and description are sent together."""
+    return "\n".join(f"T:{line}" for line in text.split("\n")), "libretranslate"
 
 
 class WorkerTestCase(unittest.TestCase):
@@ -69,7 +70,7 @@ class TranslateFeedTests(WorkerTestCase):
         def flaky(text, *_args):
             nonlocal calls
             calls += 1
-            if calls == 2:
+            if calls == 1:
                 raise RuntimeError("timed out")
             return fake_translate(text)
 
@@ -81,7 +82,7 @@ class TranslateFeedTests(WorkerTestCase):
         self.source(rss(("One", "1"), ("Bad", "2"), ("Three", "3")))
 
         def picky(text, *_args):
-            if text == "Bad":
+            if text.startswith("Bad"):
                 raise RuntimeError("error 400")
             return fake_translate(text)
 
@@ -133,7 +134,7 @@ class HtmlSummaryTests(WorkerTestCase):
     def test_html_summary_is_translated_as_text(self):
         self.source(rss(("One", "<![CDATA[<p>Hi <b>you</b></p><p>two</p>]]>")))
         worker.translate_feed(self.feed)
-        sent = self.translate.call_args_list[1].args[0]
+        sent = self.translate.call_args.args[0]
         self.assertNotIn("<", sent)
         feed_html, page = self.output()
         self.assertIn("<p>\nHi you<br/>two\n</p>", feed_html)
@@ -219,7 +220,7 @@ class RefreshTests(WorkerTestCase):
         feed = replace(self.feed, source_lang="uk", target_lang="SV")
         translate = self.patch("worker.translate_text", side_effect=fake_translate)
         worker.translate_feed(feed)
-        translate.assert_called_with("1", "uk", "SV")
+        translate.assert_called_with("One", "uk", "SV")
         xml = app.feed_cache_get(app.CFG.sqlite_path, "a")
         self.assertIn("Translation (SV)", xml)
         self.assertIn("<language>sv</language>", xml)
@@ -260,13 +261,6 @@ class TextTests(WorkerTestCase):
             "[[[PRE]]]\nif x:\n    y z\n[[[/PRE]]]",
         )
 
-    def test_image_markers_are_fully_protected(self):
-        text = "[[[IMG:http://x/i.png]]] http://evil[.]com/a"
-        protected, _ = app.protect_markers(app.protect_iocs(text)[0])
-        self.assertEqual(protected, "ZZZMARKER0ZZZ ZZZMARKER1ZZZ")
-        self.patch("worker.translate_text", side_effect=lambda t, *_: (t, "x"))
-        self.assertEqual(worker._translate_protected(text, "auto", "EN")[0], text)
-
     def test_entities_stay_text_in_html_only(self):
         def desc(summary):
             return app.entry_text({"title": "t", "summary": summary})[1]
@@ -278,27 +272,93 @@ class TextTests(WorkerTestCase):
         self.assertEqual(desc("a &amp; vector<int>"), "a & vector<int>")
         self.assertFalse(app.looks_like_html("vector<int> a < b > c <APT28>"))
 
-    def test_long_text_is_chunked_and_round_trips(self):
-        para = "[[[IMG:http://x/i.png]]]\nSee http://evil.example/a CVE-2026-12345\n"
-        text = "\n\n".join(f"{i} {'ю' * 600}\n{para}".strip() for i in range(10))
+    def test_long_text_is_chunked_and_detected_once(self):
+        lines = [f"{i} {'ю' * 600}" for i in range(10)]
         sent = []
 
-        def echo(texts, *_args):
+        def echo(texts, source, _target):
+            self.assertEqual(source, "uk")
             sent.extend(texts)
-            # Translators tend to trim surrounding whitespace.
             return [t.strip() for t in texts]
 
         self.patch("worker._lt_ready", return_value=True)
+        detect = self.patch("worker._lt_detect", return_value="uk")
         self.patch("worker.libretranslate_sync", side_effect=echo)
-        self.assertEqual(worker._translate_protected(text, "auto", "EN")[0], text)
+        self.assertEqual(worker.translate_lines(lines, "auto", "EN")[0], lines)
         self.assertGreater(len(sent), 1)
         self.assertLessEqual(max(map(len, sent)), app.CFG.lt_chunk_chars)
+        self.assertEqual(detect.call_count, 1)
 
     def test_byte_chunks_respect_the_limit(self):
         text = "\n".join(["ю" * 100] * 20)
         chunks = worker._chunk_text_bytes(text, 1000)
         self.assertEqual("\n".join(chunks), text)
         self.assertLessEqual(max(len(c.encode()) for c in chunks), 600)
+
+
+class ProtectionTests(WorkerTestCase):
+    LINES = (
+        "Файл з http://evil.example/a та hXXps[:]//evil[.]com[:]8080/x, далі",
+        "",
+        "  [[[IMG:http://x/i.png]]] CVE-2026-12345 і admin@evil[.]example",
+        "192.0.2.1 d41d8cd98f00b204e9800998ecf8427e",
+        "[[[PRE]]]",
+        "    msiexec.exe /i evil[.]top/a.msi Текст",
+        "[[[/PRE]]]",
+        "Кінець",
+    )
+
+    def run_with(self, engine):
+        calls = self.patch(
+            "worker.translate_text", side_effect=lambda t, *_: (engine(t), "x")
+        )
+        return worker.translate_lines(list(self.LINES), "uk", "EN")[0], calls
+
+    def test_only_words_are_sent_and_all_else_is_kept(self):
+        out, calls = self.run_with(lambda t: t)
+        self.assertEqual(out, list(self.LINES))
+        self.assertEqual(
+            [c.args[0] for c in calls.call_args_list],
+            ["Файл з X0X та X1X далі\nX0X X1X і X2X\nКінець"],
+        )
+
+    def test_changed_token_spelling_is_understood(self):
+        out, calls = self.run_with(lambda t: t.replace("X0X", "х 0 X"))
+        self.assertEqual(out, list(self.LINES))
+        self.assertEqual(calls.call_count, 1)
+
+    def test_nothing_is_lost_when_the_translator_drops_things(self):
+        for name, engine in {
+            "tokens": lambda t: re.sub(r"X\dX", "ZZ", t),
+            "one token": lambda t: t.replace("X1X", ""),
+            "doubled token": lambda t: t.replace("X0X", "X0X X0X"),
+            "lines": lambda t: t.replace("\n", " "),
+            "everything": lambda t: "",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.run_with(engine)[0], list(self.LINES))
+
+    def test_text_without_words_is_not_sent(self):
+        translate = self.patch("worker.translate_text")
+        lines = ["CVE-2026-12345", "1.2.3.4 - 5"]
+        self.assertEqual(worker.translate_lines(lines, "uk", "EN"), (lines, "none"))
+        translate.assert_not_called()
+
+    def test_only_damaged_old_translations_are_redone(self):
+        def usable(text, engine="deepl", revision=None):
+            row = {
+                "engine": engine,
+                "revision": revision,
+                "translated_title": "t",
+                "translated_desc": text,
+            }
+            return worker.translation_usable(row, "т", "див. CVE-2026-12345")
+
+        self.assertTrue(usable("see CVE-2026-12345"))
+        self.assertFalse(usable("see ZZCVE-2026-12345ZZ"))
+        self.assertFalse(usable("see"))
+        self.assertFalse(usable("see CVE-2026-12345", engine="libretranslate"))
+        self.assertTrue(usable("see", engine="libretranslate", revision=2))
 
 
 class ConfigTests(unittest.TestCase):

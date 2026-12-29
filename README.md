@@ -34,7 +34,8 @@ falls back to LibreTranslate automatically.
 ### Other features
 
 - IOC preservation: URLs, CVE IDs, hashes, IPv4 addresses, and email
-  addresses are protected from mangling during translation.
+  addresses, also defanged (`hXXps://evil[.]com`), are protected from mangling
+  during translation. Preformatted blocks (`<pre>`) are not translated.
 - Optional full-content fetching: pull the full article (via its link or a
   per-feed JSON/XML API) instead of translating just the feed summary.
 - Per-feed source and target languages, defaulting to the global ones.

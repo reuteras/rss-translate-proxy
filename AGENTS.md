@@ -45,16 +45,17 @@ Follow the "less is safer" posture in the user's global CLAUDE.md:
 
 ## Translation-sensitive code
 
-- IOC preservation (`protect_iocs`/`restore_iocs`) and marker protection
-  (`protect_markers`/`restore_markers`, `protect_breaks`/`restore_breaks`) in
-  `app.py` exist to stop translation engines from mangling URLs, hashes,
-  CVE IDs, line breaks, and embedded image markers. If you touch text
-  processing in the translate path, verify these round-trip correctly —
-  a broken marker regex silently corrupts feed content rather than erroring.
+- `translate_lines` in `worker.py` keeps translators from mangling content. It
+  sends plain lines (no markers for line breaks), leaves lines without words and
+  `[[[PRE]]]` blocks alone, and swaps IOCs and image markers for `X0X` tokens
+  (`split_protected`/`restore_tokens` in `app.py`). It must check what comes
+  back (number of lines, each token exactly once) and otherwise translate around
+  the protected parts. Real engines do break this: LibreTranslate garbled the
+  earlier `ZZZMARKER0ZZZ` tokens and dropped the IOCs in them. Try changes here
+  against a real LibreTranslate, in both directions, not only with the stubs.
 - `worker.py` chunks text before sending to translation providers
   (`_chunk_text` for LibreTranslate, `_chunk_text_bytes` for DeepL's 128KiB
-  request limit). They split at single line breaks, because `protect_breaks`
-  leaves no blank lines. Preserve chunk-then-rejoin behavior if you change
+  request limit). They split at line breaks. Preserve chunk-then-rejoin behavior if you change
   provider calls.
 - DeepL quota exhaustion (`_DeepLQuotaExceeded`) triggers an automatic
   fallback to LibreTranslate in `translate_text` — don't remove this without

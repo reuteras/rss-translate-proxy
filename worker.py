@@ -18,6 +18,7 @@ from app import (
     CFG,
     DEEPL_API_KEY,
     DEEPL_ENDPOINT,
+    IOC_RE,
     LIBRETRANSLATE_API_KEY,
     LIBRETRANSLATE_ENDPOINT,
     FeedConfig,
@@ -38,14 +39,11 @@ from app import (
     feed_status_update,
     full_text_cache_get,
     full_text_cache_put,
+    join_with_tokens,
     looks_like_html,
     pick_item_id,
-    protect_breaks,
-    protect_iocs,
-    protect_markers,
-    restore_breaks,
-    restore_iocs,
-    restore_markers,
+    restore_tokens,
+    split_protected,
     text_hash,
 )
 
@@ -435,6 +433,24 @@ def libretranslate_sync(
         raise RuntimeError("LibreTranslate response missing translatedText")
 
 
+def _lt_detect(text: str) -> str:
+    """Detect the language once for a whole text. With "auto", LibreTranslate
+    would decide per chunk, and it returns a chunk it takes for the target
+    language untranslated."""
+    payload = {"q": text[:5000]}
+    if LIBRETRANSLATE_API_KEY:
+        payload["api_key"] = LIBRETRANSLATE_API_KEY
+    try:
+        with httpx2.Client(timeout=CFG.lt_timeout_seconds) as client:
+            r = client.post(
+                _lt_endpoint().removesuffix("/translate") + "/detect", json=payload
+            )
+        return str(r.json()[0]["language"])
+    except (httpx2.HTTPError, ValueError, LookupError, TypeError) as e:
+        log(f"libretranslate language detection failed, using auto: {e}")
+        return "auto"
+
+
 def translate_text(text: str, source_lang: str, target_lang: str) -> tuple[str, str]:
     """Translate one text. Returns (translation, engine that produced it)."""
     provider = (CFG.translation_provider or "deepl").lower()
@@ -455,6 +471,8 @@ def translate_text(text: str, source_lang: str, target_lang: str) -> tuple[str, 
         )
     # LibreTranslate expects lower-case language codes like 'uk' and 'en'
     lt_source = (source_lang or "auto").lower()
+    if lt_source == "auto":
+        lt_source = _lt_detect(text)
     return (
         _translate_with_chunking(text, lt_source, target_lang.lower()),
         "libretranslate",
@@ -466,10 +484,8 @@ def _chunk_text(
 ) -> list[str]:
     """Split text at line breaks into chunks of at most `limit`.
 
-    protect_breaks/protect_markers put every break marker on its own line and
-    leave no blank lines, so lines are the unit to split on. Joining the chunks
-    with a newline gives back the exact input. A single line longer than the
-    limit is kept whole.
+    Joining the chunks with a newline gives back the exact input. A single line
+    longer than the limit is kept whole.
     """
     parts: list[str] = []
     buf: list[str] = []
@@ -526,15 +542,84 @@ def _translate_with_chunking_deepl(
     )
 
 
-def _translate_protected(
-    text: str, source_lang: str, target_lang: str
-) -> tuple[str, str]:
-    """Translate text with IOCs, line breaks and markers kept intact."""
-    protected, iocs = protect_iocs(text) if CFG.preserve_iocs else (text, {})
-    protected, markers = protect_markers(protect_breaks(protected))
-    translated, engine = translate_text(protected, source_lang, target_lang)
-    translated = restore_breaks(restore_markers(translated, markers))
-    return restore_iocs(translated, iocs), engine
+_LETTER_RE = re.compile(r"[^\W\d_]")
+
+
+def translate_lines(
+    lines: list[str], source_lang: str, target_lang: str
+) -> tuple[list[str], str]:
+    """Translate lines, keeping their number, indentation, IOCs and markers.
+
+    Lines without words and [[[PRE]]] blocks (code, commands, IOC lists) are
+    kept as they are. What the translator returns is checked: if it changed the
+    number of lines or lost a protected part, smaller pieces are translated so
+    that nothing can go missing. Returns (lines, engine).
+    """
+    engines: set[str] = set()
+
+    def send(text: str) -> str:
+        translated, engine = translate_text(text, source_lang, target_lang)
+        engines.update(engine.split("+"))
+        return translated
+
+    def send_piece(text: str) -> str:
+        core = text.strip()
+        if not _LETTER_RE.search(core):
+            return text
+        start = text.index(core)
+        translated = " ".join(send(core).split()) or core
+        return text[:start] + translated + text[start + len(core) :]
+
+    out = list(lines)
+    todo: list[tuple[int, list[str], list[str]]] = []
+    in_pre = False
+    for i, line in enumerate(lines):
+        if "[[[PRE]]]" in line:
+            in_pre = True
+        if not in_pre:
+            texts, protected = split_protected(line.strip(), CFG.preserve_iocs)
+            if any(_LETTER_RE.search(t) for t in texts):
+                todo.append((i, texts, protected))
+        if "[[[/PRE]]]" in line:
+            in_pre = False
+    if not todo:
+        return out, "none"
+
+    sources = [join_with_tokens(texts) for _, texts, _ in todo]
+    results = send("\n".join(sources)).split("\n")
+    if len(results) != len(sources):
+        log("translator changed the number of lines; translating line by line")
+        results = [send_piece(source) for source in sources]
+
+    for (i, texts, protected), result in zip(todo, results, strict=True):
+        translated = restore_tokens(result.strip(), protected)
+        if translated is None:
+            log("translator lost a protected part; translating around it")
+            pieces = [send_piece(t) for t in texts]
+            translated = pieces[0] + "".join(
+                part + piece for part, piece in zip(protected, pieces[1:], strict=True)
+            )
+        line = lines[i]
+        indent = line[: len(line) - len(line.lstrip())]
+        out[i] = indent + (translated or line.strip())
+    return out, "+".join(sorted(engines))
+
+
+def translation_usable(row: dict[str, Any], title: str, desc: str) -> bool:
+    """False for a cached translation that an older version damaged."""
+    if row.get("revision") is not None:
+        return True
+    if "libretranslate" in row["engine"]:
+        return False
+    # Rows from before #131 always say "deepl", so look at the text itself:
+    # leftover markers (ZZZMARKER0ZZZ) or missing IOCs.
+    source = f"{title}\n{desc}"
+    result = f"{row['translated_title']}\n{row['translated_desc']}"
+    if re.search(r"ZZ|\u0417\u0417\u0417", result) and "ZZ" not in source:
+        return False
+    return not CFG.preserve_iocs or all(
+        m.group(0) in result for m in IOC_RE.finditer(source)
+    )
 
 
 def _translate_item(
@@ -544,13 +629,12 @@ def _translate_item(
     max_attempts = 5
     for attempt in range(1, max_attempts + 1):
         try:
-            t_title, title_engine = _translate_protected(
-                title, source_lang, target_lang
+            # Together, so that the language of a short title is detected from
+            # the whole article.
+            lines, engine = translate_lines(
+                [" ".join(title.split()), *desc.split("\n")], source_lang, target_lang
             )
-            t_desc, desc_engine = _translate_protected(desc, source_lang, target_lang)
-            # The engines differ when the DeepL quota runs out in between.
-            engine = "+".join(sorted({title_engine, desc_engine}))
-            return t_title, t_desc, engine
+            return lines[0], "\n".join(lines[1:]), engine
         except Exception as e:
             msg = str(e)
             retryable = isinstance(e, _ProviderUnavailable) or any(
@@ -567,7 +651,7 @@ def _translate_item(
 
 # Raise this when a code change alters text extraction or rendering, so that
 # cached articles and unchanged (HTTP 304) feeds are processed again.
-CONTENT_REVISION = "2"
+CONTENT_REVISION = "3"
 
 
 def get_full_text(feed_cfg: FeedConfig, entry: Any, link: str) -> str:
@@ -693,7 +777,7 @@ def translate_feed(feed_cfg: FeedConfig) -> int:
         ckey = cache_key_for_item(feed_cfg.id, item_id, src_h, feed_cfg.target_lang)
 
         cached = cache_get(CFG.sqlite_path, ckey)
-        if cached:
+        if cached and translation_usable(cached, title, desc):
             log(f"feed={feed_cfg.id} cache hit id={item_id}")
             continue
         log(f"feed={feed_cfg.id} cache miss id={item_id}")
