@@ -271,7 +271,9 @@ def fetch_full_text(url: str) -> str:
     if not url:
         return ""
     headers = {"User-Agent": "rss-translate-proxy/1.0"}
-    with httpx2.Client(timeout=CFG.full_content_timeout_seconds) as client:
+    with httpx2.Client(
+        timeout=CFG.full_content_timeout_seconds, follow_redirects=True
+    ) as client:
         r = client.get(url, headers=headers)
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}")
@@ -310,7 +312,9 @@ def fetch_full_text_via_api(feed_cfg, entry: Any) -> str:
         return ""
     url = feed_cfg.full_content_api_url_template.replace("{id}", article_id)
     headers = {"User-Agent": "rss-translate-proxy/1.0"}
-    with httpx2.Client(timeout=CFG.full_content_timeout_seconds) as client:
+    with httpx2.Client(
+        timeout=CFG.full_content_timeout_seconds, follow_redirects=True
+    ) as client:
         r = client.get(url, headers=headers)
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}")
@@ -651,7 +655,7 @@ def _translate_item(
 
 # Raise this when a code change alters text extraction or rendering, so that
 # cached articles and unchanged (HTTP 304) feeds are processed again.
-CONTENT_REVISION = "3"
+CONTENT_REVISION = "4"
 
 
 def get_full_text(feed_cfg: FeedConfig, entry: Any, link: str) -> str:

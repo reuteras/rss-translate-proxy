@@ -57,15 +57,16 @@ class FullTextTests(HttpTestCase):
         with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
             worker.fetch_full_text(self.URL)
 
-    @unittest.expectedFailure
     def test_redirects_are_followed(self):
-        """Known bug: httpx2 doesn't follow redirects unless told to."""
         self.answers["/article"] = httpx2.Response(301, headers={"location": "/new"})
         self.answers["/new"] = httpx2.Response(200, text="<p>One</p>")
         self.assertEqual(worker.fetch_full_text(self.URL), "One")
+        self.answers["/text"] = httpx2.Response(200, json={"text": "Two"})
+        moved = httpx2.Response(301, headers={"location": "/text"})
+        self.assertEqual(self.api(moved, full_content_api_text_path="text"), "Two")
 
     def api(self, response: httpx2.Response, link="https://s.example/a/12345", **config):
-        self.answers = {"/api/12345": response}
+        self.answers["/api/12345"] = response
         feed = replace(
             self.feed,
             full_content_api_url_template="https://s.example/api/{id}",

@@ -682,9 +682,10 @@ def build_translated_feed_xml(
         if CFG.original_mode == "text" and item_desc:
             combined += f"\n<hr/>\n<p><strong>Original</strong></p>\n{item_desc}\n"
         elif CFG.original_mode == "link" and link:
+            escaped_link = html.escape(str(link))
             combined += (
                 f"\n<hr/>\n<p><strong>Original</strong></p>\n"
-                f'<p><a href="{link}">{link}</a></p>\n'
+                f'<p><a href="{escaped_link}">{escaped_link}</a></p>\n'
             )
         fe.description(combined or t_desc or "")
 
@@ -916,7 +917,12 @@ def image(name: str):
         raise HTTPException(status_code=404, detail="Not found")
     mime, _ = mimetypes.guess_type(path)
     _log(f"image serve name={name} bytes={os.path.getsize(path)}")
-    return FileResponse(path, media_type=mime or "application/octet-stream")
+    # The policy stops scripts in SVG images that are opened directly.
+    return FileResponse(
+        path,
+        media_type=mime or "application/octet-stream",
+        headers={"Content-Security-Policy": CSP_HEADER},
+    )
 
 
 @app.get("/feeds/{feed_id}.xml")
