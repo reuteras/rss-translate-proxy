@@ -115,9 +115,7 @@ class ImageTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(get(f"/images/{name}").status_code, 404)
 
-    @unittest.expectedFailure
     def test_svg_cannot_run_scripts(self):
-        """Known bug: a script in an SVG image runs if it is opened directly."""
         (self.images / f"{NAME}.svg").write_text("<svg/>", encoding="utf-8")
         policy = get(f"/images/{NAME}.svg").headers.get("content-security-policy", "")
         self.assertIn("default-src 'none'", policy)
@@ -146,10 +144,10 @@ class OutputTests(unittest.TestCase):
             self.assertNotIn("s.example", self.description(mode))
         self.assertNotIn("Original", self.description("none"))
 
-    @unittest.expectedFailure
     def test_links_are_escaped(self):
-        """Known bug: a link in the source can add HTML to the feed."""
-        self.assertNotIn("<i>", self.description("link"))
+        description = self.description("link")
+        self.assertNotIn("<i>", description)
+        self.assertEqual(description.count("&amp;b=&quot;&gt;&lt;i&gt;x"), 2)
 
     def test_original_on_the_entry_page(self):
         def page(mode):
