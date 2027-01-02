@@ -4,7 +4,6 @@ import asyncio
 import sqlite3
 import tempfile
 import time
-import tomllib
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -35,6 +34,10 @@ def get(path: str) -> httpx2.Response:
 
 class VersionTests(unittest.TestCase):
     def test_app_version_matches_pyproject(self):
+        # Not at the top: the older ruff in super-linter takes tomllib for a
+        # third-party module and wants another import order than ours.
+        import tomllib
+
         pyproject = Path(__file__).parent.parent / "pyproject.toml"
         project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
         self.assertEqual(app.app.version, project["version"])
