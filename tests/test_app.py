@@ -4,6 +4,7 @@ import asyncio
 import sqlite3
 import tempfile
 import time
+import tomllib
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -30,6 +31,13 @@ def get(path: str) -> httpx2.Response:
 
     with mock.patch("app._log"):
         return asyncio.run(request())
+
+
+class VersionTests(unittest.TestCase):
+    def test_app_version_matches_pyproject(self):
+        pyproject = Path(__file__).parent.parent / "pyproject.toml"
+        project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+        self.assertEqual(app.app.version, project["version"])
 
 
 class PageTests(WorkerTestCase):

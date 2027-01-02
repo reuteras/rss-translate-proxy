@@ -1,7 +1,7 @@
 [project]
 name = "rss-translate-proxy"
-version = "0.1.0"
-description = "Add your description here"
+version = "1.0.0"
+description = "Proxy that translates RSS/Atom feeds and serves them as RSS"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
